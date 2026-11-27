@@ -220,3 +220,88 @@ Testes de funcionalidades do APP:
 ![Teste de Reset autenticado](/dist/image-3.png)
 
 ![Gerando nova contagem e testando reset sem autenticação](/dist/image-4.png)
+
+---
+
+Parte 4 — Preparação de nós Ubuntu com Ansible
+
+O playbook em `ansible/playbook.yml` prepara Ubuntu 22.04/24.04 como **worker k0s**. O k0s fornece o runtime containerd integrado; não instalamos Docker no nó. O playbook instala pacotes de rede necessários, configura `overlay`/`br_netfilter` e encaminhamento IP, cria usuário de operação com chave SSH e sudo, desabilita login SSH por senha e root, instala o binário k0s e habilita `k0sworker`.
+
+### Decisões e segurança
+
+- O usuário de operação usa chaves públicas autorizadas; nenhuma chave privada deve ser armazenada no repositório. O exemplo de inventário usa um IP de documentação e deve ser substituído.
+- O usuário é incluído no grupo `sudo`, mas o playbook não configura `NOPASSWD`: a elevação exige senha. Isso reduz o impacto de uma sessão SSH comprometida; o Ansible solicita a senha interativamente com `-K`/`--ask-become-pass`.
+- `PasswordAuthentication`, `KbdInteractiveAuthentication` e `PermitRootLogin` são desabilitados via drop-in do OpenSSH.
+- A versão do k0s é fixada em `group_vars/all.yml.example` para builds reproduzíveis; atualizações devem ser planejadas e testadas.
+- `serial: 1` limita cada execução a um nó por vez. Ainda assim, o procedimento operacional começa com o grupo canário e só depois inclui os demais nós.
+- O token de join do k0s é segredo. Armazene `vault_k0s_token` em Ansible Vault ou mecanismo equivalente, nunca em texto claro versionado.
+
+### Preparar inventário e variáveis
+
+Copie os exemplos e ajuste o host, usuário SSH e chave pública:
+
+```bash
+cp ansible/inventory.ini.example ansible/inventory.ini
+mkdir -p ansible/group_vars
+cp ansible/group_vars/all.yml.example ansible/group_vars/all.yml
+```
+
+Em `ansible/inventory.ini`, use o endereço real do primeiro nó. Em `ansible/group_vars/all.yml`, troque o placeholder pela chave pública SSH. Crie um arquivo Vault para o token do cluster:
+
+```bash
+ansible-vault create ansible/group_vars/vault.yml
+```
+
+Inclua nele `vault_k0s_token: "<token de join emitido pelo controller k0s>"` e adicione ao arquivo `all.yml` a referência `k0s_token: "{{ vault_k0s_token }}"`, caso ainda não esteja. Não registre o token em shell history.
+
+Instale as coleções necessárias no controlador Ansible:
+
+```bash
+ansible-galaxy collection install ansible.posix community.general
+```
+
+### Aplicação gradual: um nó primeiro
+
+Valide conectividade e privilégios no canário:
+
+```bash
+ansible -i ansible/inventory.ini canary -m ansible.builtin.ping
+ansible -i ansible/inventory.ini canary -b -m ansible.builtin.command -a 'id'
+```
+
+Faça primeiro um dry-run e revise as mudanças:
+
+```bash
+ansible-playbook -i ansible/inventory.ini ansible/playbook.yml \
+  --limit canary --check --diff --ask-vault-pass --ask-become-pass
+```
+
+Depois aplique somente no canário:
+
+```bash
+ansible-playbook -i ansible/inventory.ini ansible/playbook.yml \
+  --limit canary --ask-vault-pass --ask-become-pass
+```
+
+Verifique acesso SSH com a nova conta, sudo, política SSH e serviço:
+
+```bash
+ssh operador@<ip-do-no> 'sudo id; sudo systemctl is-active k0sworker; sudo systemctl is-enabled k0sworker'
+ssh operador@<ip-do-no> 'sudo sshd -T | grep -E "^(passwordauthentication|kbdinteractiveauthentication|permitrootlogin)"'
+```
+
+Confirme também que o worker entrou no cluster pelo controller k0s (`k0s kubectl get nodes`) e está `Ready`. Só depois da validação, adicione os demais hosts ao grupo `k0s_nodes` e execute sem `--limit`; o playbook continua aplicando um host por vez por causa de `serial: 1`:
+
+```bash
+ansible-playbook -i ansible/inventory.ini ansible/playbook.yml \\
+  --ask-vault-pass --ask-become-pass
+```
+
+### Idempotência e teste
+
+
+### Idempotência e teste
+
+O playbook usa módulos declarativos para pacotes, usuário, chaves, arquivos, módulos, sysctl e serviço. Pode ser executado novamente para convergir a configuração. O script de instalação só cria a unidade `k0sworker` quando ainda não está habilitada; depois garante o serviço ativo.
+
+Este playbook foi preparado, mas **não foi executado**. Houve a tentativa de usar um container Ubuntu como alvo, porém o teste não avançou da conexão SSH: o container rejeitou a autenticação configurada e o WSL não tinha `sshpass`, necessário para a conexão Ansible por senha. Não prosseguimos com essa configuração porque um container comum também não representa adequadamente um host Ubuntu para validar todo o playbook: o k0s worker depende de systemd, módulos do kernel, cgroups e recursos de rede do host. Assim, mesmo superando o SSH, o teste não comprovaria a instalação e operação do nó como em uma VM. O teste adequado é em uma VM descartável Ubuntu 22.04/24.04; O modo `--check` também não simula integralmente mudanças de serviço, download ou join do k0s. A instalação baixa o binário do GitHub Releases, portanto nós sem saída direta precisam de proxy/mirror configurado para Ansible ou de distribuição interna do binário.
