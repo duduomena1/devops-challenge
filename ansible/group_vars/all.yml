@@ -1,0 +1,11 @@
+---
+ops_user: operador
+
+# Adicione as chaves públicas autorizadas do time. Não coloque chaves privadas aqui.
+ops_authorized_keys:
+  - "<ssh-key>"
+
+# k0s instala/configura o runtime containerd integrado; não é necessário instalar Docker.
+k0s_version: "v1.32.3+k0s.0"
+k0s_role: worker
+k0s_token: "{{ vault_k0s_token }}"

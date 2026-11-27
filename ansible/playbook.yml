@@ -1,0 +1,174 @@
+---
+- name: Preparar nó Ubuntu para k0s
+  hosts: k0s_nodes
+  become: true
+  serial: 1
+  gather_facts: true
+
+  vars:
+    required_ubuntu_versions:
+      - "22.04"
+      - "24.04"
+    k0s_binary: /usr/local/bin/k0s
+    k0s_config_dir: /etc/k0s
+    k0s_install_script: /usr/local/sbin/install-k0s-worker
+
+  pre_tasks:
+    - name: Garantir Ubuntu 22.04 ou 24.04
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution == "Ubuntu"
+          - ansible_distribution_version in required_ubuntu_versions
+        fail_msg: "Este playbook suporta somente Ubuntu 22.04 e 24.04."
+
+    - name: Validar variáveis essenciais
+      ansible.builtin.assert:
+        that:
+          - ops_user is defined
+          - ops_authorized_keys is defined
+          - ops_authorized_keys | length > 0
+          - k0s_token is defined
+          - k0s_token | length > 0
+        fail_msg: "Defina usuário, chave(s) pública(s) e token k0s."
+      no_log: true
+
+  tasks:
+    - name: Instalar pacotes base
+      ansible.builtin.apt:
+        name:
+          - curl
+          - ca-certificates
+          - iptables
+          - socat
+          - vim
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Criar usuário de operação
+      ansible.builtin.user:
+        name: "{{ ops_user }}"
+        groups: sudo
+        append: true
+        shell: /bin/bash
+        create_home: true
+        state: present
+
+    - name: Instalar chaves SSH autorizadas do usuário de operação
+      ansible.posix.authorized_key:
+        user: "{{ ops_user }}"
+        key: "{{ ops_authorized_keys | join('\n') }}"
+        state: present
+        exclusive: true
+
+    - name: Desabilitar autenticação SSH por senha e login root
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/00-k0s-hardening.conf
+        content: |
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PermitRootLogin no
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reiniciar SSH
+
+    - name: Carregar módulos necessários do kernel na inicialização
+      ansible.builtin.copy:
+        dest: /etc/modules-load.d/k0s.conf
+        content: |
+          overlay
+          br_netfilter
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Carregar módulo overlay
+      community.general.modprobe:
+        name: overlay
+        state: present
+
+    - name: Carregar módulo br_netfilter
+      community.general.modprobe:
+        name: br_netfilter
+        state: present
+
+    - name: Configurar sysctl para encaminhamento e bridge de rede
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/99-k0s.conf
+        content: |
+          net.ipv4.ip_forward = 1
+          net.bridge.bridge-nf-call-iptables = 1
+          net.bridge.bridge-nf-call-ip6tables = 1
+        owner: root
+        group: root
+        mode: "0644"
+      register: k0s_sysctl_file
+
+    - name: Aplicar sysctl do Kubernetes
+      ansible.builtin.command: sysctl --system
+      when: k0s_sysctl_file.changed
+      changed_when: true
+
+    - name: Baixar binário k0s na versão definida
+      ansible.builtin.get_url:
+        url: "https://github.com/k0sproject/k0s/releases/download/{{ k0s_version }}/k0s-{{ k0s_version }}-amd64"
+        dest: "{{ k0s_binary }}"
+        mode: "0755"
+        owner: root
+        group: root
+      when: ansible_architecture == "x86_64"
+
+    - name: Criar diretório de configuração k0s
+      ansible.builtin.file:
+        path: "{{ k0s_config_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Instalar script idempotente de inicialização do worker k0s
+      ansible.builtin.copy:
+        dest: "{{ k0s_install_script }}"
+        owner: root
+        group: root
+        mode: "0700"
+        content: |
+          #!/bin/sh
+          set -eu
+          if ! systemctl is-enabled --quiet k0sworker 2>/dev/null; then
+            {{ k0s_binary }} install worker --token-file {{ k0s_config_dir }}/worker.token
+          fi
+          systemctl enable --now k0sworker
+
+    - name: Instalar token k0s sem expor em saída do Ansible
+      ansible.builtin.copy:
+        dest: "{{ k0s_config_dir }}/worker.token"
+        content: "{{ k0s_token }}\n"
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+      notify: Reiniciar worker k0s
+
+    - name: Instalar ou garantir serviço worker k0s
+      ansible.builtin.command: "{{ k0s_install_script }}"
+      register: k0s_install_result
+      changed_when: "'Created' in k0s_install_result.stdout or 'Created' in k0s_install_result.stderr"
+
+    - name: Garantir que worker k0s esteja habilitado e em execução
+      ansible.builtin.systemd:
+        name: k0sworker
+        enabled: true
+        state: started
+
+  handlers:
+    - name: Reiniciar SSH
+      ansible.builtin.service:
+        name: ssh
+        state: restarted
+
+    - name: Reiniciar worker k0s
+      ansible.builtin.systemd:
+        name: k0sworker
+        state: restarted
