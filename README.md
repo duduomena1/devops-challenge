@@ -122,3 +122,101 @@ Na interface do GitLab, abra o pipeline dessa tag e inicie o job deploy_producti
 O runner precisa permitir Docker-in-Docker para o build. O cluster deve estar acessível a partir do runner, e o kubeconfig deve conter o contexto especificado nas variáveis. Os manifests e o Deployment contador precisam existir no namespace de destino antes do deploy.
 
 O job atualiza a imagem do Deployment existente; ele não instala os manifests nem configura secrets do cluster. Esses recursos devem ser preparados separadamente.
+
+---
+
+## Parte 3 — Migração para Kubernetes
+
+O manifesto da aplicação é mantido em um único arquivo (`manifest.yml`) para facilitar a execução do desafio. Ele declara o namespace `contador`, o Secret da API, o Deployment, o PVC, o Service e o Ingress. Em um ambiente maior, os recursos e configurações por ambiente poderiam ser separados ou organizados com Kustomize/Helm.
+
+### Decisões
+
+- **Uma réplica:** o contador grava em arquivo e a aplicação usa `threading.Lock`, que coordena apenas threads do mesmo processo. Uma réplica evita apresentar o arquivo local como se fosse um contador distribuído consistente.
+- **PVC `ReadWriteOnce` de 500 Mi:** o volume persiste `/data` quando o Pod é recriado. O tamanho deve corresponder ao PVC já criado; alterar PVC existente depende de suporte de expansão da `StorageClass` e não é possível reduzi-lo.
+- **Escala horizontal e NFS:** para vários Pods montarem o mesmo volume com escrita, o backend precisa suportar `ReadWriteMany` (RWX). Em um cluster k0s on-premise, uma opção é um servidor NFS acessível por todos os nós, com provisionador/StorageClass NFS que ofereça RWX. O PVC sozinho não instala nem fornece NFS. Mesmo com NFS, a aplicação atual não coordena gravações entre Pods; para um contador correto sob concorrência, é preciso adicionar locking distribuído ou usar um banco de dados.
+- **Secret como arquivo:** `contador-api-token` é montado em `/run/secrets/api_token`; o entrypoint lê o arquivo e exporta `API_TOKEN` somente ao iniciar o processo. O manifesto recebe o valor por variável durante a aplicação e não declara o token como variável de ambiente do container. O valor real não deve ser versionado.
+- **Sem token automático da ServiceAccount:** `automountServiceAccountToken: false` evita montar credenciais de API do Kubernetes que esta aplicação não utiliza. O Secret da aplicação continua montado separadamente em `/run/secrets`.
+- **Segurança do container:** o processo roda como UID/GID 10001, sem elevação de privilégios e sem capabilities adicionais. `fsGroup: 10001` solicita acesso ao volume para esse grupo; o comportamento final depende do driver de armazenamento.
+- **Health checks:** startup, readiness e liveness usam `/healthz`, endpoint implementado pela aplicação.
+- **Rede e TLS:** o Service `ClusterIP` expõe a aplicação internamente. O Ingress encaminha `contador.exemplo.local` por HTTPS e referencia o Secret TLS `contador-tls`.
+- **Recursos e atualização:** requests/limits de CPU e memória reproduzem limites aproximados da stack. O Deployment usa atualização gradual; com PVC `ReadWriteOnce`, o rollout pode depender da capacidade do provisionador de montar o volume durante a substituição do Pod. Se ficar pendente, considerar estratégia `Recreate` (com breve indisponibilidade) ou um backend apropriado à estratégia de rollout.
+
+### Executar no Minikube
+
+Pré-requisitos: Docker, `kubectl`, Minikube, `envsubst` e uma imagem local compatível com a arquitetura do cluster.
+
+```bash
+minikube start
+minikube addons enable ingress
+minikube image load contador:minikube
+```
+
+Crie o Secret TLS local para o Ingress. O certificado autoassinado é apenas para teste:
+
+```bash
+openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
+  -keyout tls.key -out tls.crt \
+  -subj "/CN=contador.exemplo.local" \
+  -addext "subjectAltName=DNS:contador.exemplo.local"
+
+kubectl create secret tls contador-tls -n contador \
+  --cert=tls.crt --key=tls.key
+```
+
+Defina um token de teste e aplique o manifesto. `envsubst` substitui `${API_TOKEN}`; `kubectl apply` não faz essa interpolação sozinho:
+
+```bash
+export API_TOKEN='token-local-de-teste'
+envsubst < manifest.yml | kubectl apply -f -
+unset API_TOKEN
+```
+
+O manifesto cria o namespace `contador`, mas o Secret TLS precisa existir nesse namespace antes de o Ingress servir HTTPS. Se o manifesto também declarar o Secret da API com `stringData`, aplique-o com o comando acima. Não salve o token real no arquivo.
+
+Espere pelo PVC e pelo Deployment e confira os recursos:
+
+```bash
+kubectl get pvc,pods,svc,ingress -n contador
+kubectl rollout status deployment/contador -n contador
+kubectl describe pod -n contador -l app=contador
+```
+
+Configure `contador.exemplo.local` para apontar ao endereço do Cluster. Em ambiente linux obtenha o IP e adicione uma entrada ao `/etc/hosts`:
+
+```text
+<IP_DO_Cluster> contador.exemplo.local
+```
+
+Teste saúde, visita e reset autenticado:
+
+```bash
+curl -k https://contador.exemplo.local/healthz
+curl -k https://contador.exemplo.local/
+curl -k -X POST https://contador.exemplo.local/reset \
+  -H 'X-Api-Token: token-local-de-teste'
+```
+
+`-k` aceita o certificado autoassinado no teste. Em produção, use certificado de uma autoridade confiável e injete o Secret por um gerenciador de segredos adequado.
+
+### Limitações e riscos
+
+Esta configuração demonstra um Pod com dados persistentes, não alta disponibilidade do contador. O PVC depende da StorageClass e da política de retenção do volume. A perda do backend ou uma remoção indevida do PVC pode causar perda de dados. O Ingress requer controlador instalado e o Secret TLS correto. O Secret Kubernetes, por si só, não cifra o valor no repositório Git nem substitui controle de acesso e criptografia em repouso no cluster.
+
+Antes de migrar dezenas de serviços, validar storage e backup/restauração, certificados, DNS, políticas de rede, limites e requests, probes, rollout/rollback, gestão de secrets, observabilidade e compatibilidade entre a semântica do Swarm e os controladores Kubernetes. A estratégia deve ser testada serviço a serviço, incluindo falhas e recuperação.
+
+### Estado do teste
+
+O procedimento acima descreve a execução pretendida em Minikube. O ambiente usado para preparar este repositório não tinha Minikube nem daemon Docker disponíveis, então a aplicação e o Ingress não foram verificados aqui. Registrar nesta seção a saída real dos comandos após o teste local.
+
+
+
+![Recursos p1](/dist/image.png)
+![Recursos p2](/dist/image-1.png)
+
+Testes de funcionalidades do APP:
+
+![healtz route e contagem](/dist/image-2.png)
+
+![Teste de Reset autenticado](/dist/image-3.png)
+
+![Gerando nova contagem e testando reset sem autenticação](/dist/image-4.png)
