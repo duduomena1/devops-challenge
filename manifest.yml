@@ -1,0 +1,151 @@
+# Manifesto único para facilitar a execução do desafio.
+# Em produção, os recursos e ambientes podem ser organizados em arquivos separados.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: contador
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: contador-api-token
+  namespace: contador
+type: Opaque
+stringData:
+  # Defina API_TOKEN no ambiente antes de renderizar este manifesto.
+  api_token: "${API_TOKEN}"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: contador
+  namespace: contador
+  labels:
+    app: contador
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: contador
+  template:
+    metadata:
+      labels:
+        app: contador
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 10001
+      containers:
+        - name: contador
+          image: contador:minikube
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: APP_MESSAGE
+              value: "Contador em produção"
+            - name: DATA_DIR
+              value: /data
+          volumeMounts:
+            - name: contador-data
+              mountPath: /data
+            - name: api-token
+              mountPath: /run/secrets
+              readOnly: true
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            failureThreshold: 10
+            periodSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+      volumes:
+        - name: contador-data
+          persistentVolumeClaim:
+            claimName: contador-dados
+        - name: api-token
+          secret:
+            secretName: contador-api-token
+            items:
+              - key: api_token
+                path: api_token
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: contador-dados
+  namespace: contador
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 500Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: contador
+  namespace: contador
+spec:
+  type: ClusterIP
+  selector:
+    app: contador
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: contador
+  namespace: contador
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - contador.exemplo.local
+      secretName: contador-tls
+  rules:
+    - host: contador.exemplo.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: contador
+                port:
+                  number: 8080
